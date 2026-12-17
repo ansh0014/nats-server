@@ -15538,3 +15538,85 @@ func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) 
 	_, err = sub.Fetch(1, nats.MaxWait(200*time.Millisecond))
 	require_Error(t, err, nats.ErrTimeout)
 }
+
+func TestJetStreamConsumerCorruptStateRecreate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		key     string
+		corrupt []byte
+	}{
+		{name: "plaintext", corrupt: []byte{0, 0, 0, 0}},
+		{name: "encrypted-truncated", key: "s3cr3t", corrupt: []byte{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storeDir := t.TempDir()
+			opts := DefaultTestOptions
+			opts.Port = -1
+			opts.JetStream = true
+			opts.StoreDir = storeDir
+			opts.JetStreamKey = tc.key
+
+			s := RunServer(&opts)
+			defer func() {
+				if s != nil {
+					s.Shutdown()
+				}
+			}()
+
+			nc, js := jsClientConnect(t, s)
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:     "TEST",
+				Subjects: []string{"foo"},
+				Storage:  nats.FileStorage,
+			})
+			require_NoError(t, err)
+
+			for i := 1; i <= 3; i++ {
+				_, err = js.Publish("foo", []byte(fmt.Sprintf("msg-%d", i)))
+				require_NoError(t, err)
+			}
+
+			sub, err := js.PullSubscribe("foo", "C")
+			require_NoError(t, err)
+			msgs, err := sub.Fetch(1, nats.MaxWait(2*time.Second))
+			require_NoError(t, err)
+			require_NoError(t, msgs[0].AckSync())
+
+			mset, err := s.GlobalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			o := mset.lookupConsumer("C")
+			require_NotNil(t, o)
+			stateFile := o.store.(*consumerFileStore).ifn
+
+			nc.Close()
+			s.Shutdown()
+
+			// Corrupt the consumer state file on disk (simulating power loss).
+			require_NoError(t, os.WriteFile(stateFile, tc.corrupt, 0600))
+
+			// Restart the server; the corrupt consumer is skipped and cleaned up.
+			s = RunServer(&opts)
+			nc, js = jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err = js.ConsumerInfo("TEST", "C")
+			require_Error(t, err, nats.ErrConsumerNotFound)
+
+			// Recreating the consumer via the API must succeed with the chosen start point.
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+				Durable:       "C",
+				AckPolicy:     nats.AckExplicitPolicy,
+				DeliverPolicy: nats.DeliverByStartSequencePolicy,
+				OptStartSeq:   2,
+			})
+			require_NoError(t, err)
+
+			sub, err = js.PullSubscribe("foo", "C")
+			require_NoError(t, err)
+			msgs, err = sub.Fetch(1, nats.MaxWait(2*time.Second))
+			require_NoError(t, err)
+			require_Equal(t, string(msgs[0].Data), "msg-2")
+			require_NoError(t, msgs[0].AckSync())
+		})
+	}
+}

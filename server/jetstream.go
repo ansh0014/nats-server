@@ -1443,6 +1443,11 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 					if err := os.RemoveAll(filepath.Join(odir, ofi.Name())); err != nil {
 						s.Warnf("    Error removing consumer '%s > %s > %s': %v", a.Name, mset.name(), cfg.Name, err)
 					}
+				} else if IsNatsErr(err, JSConsumerStoreFailedErrF) && strings.Contains(err.Error(), errCorruptState.Error()) {
+					s.Warnf("    Removing corrupt consumer state for '%s > %s > %s'", a.Name, mset.name(), cfg.Name)
+					if err := os.RemoveAll(filepath.Join(odir, ofi.Name())); err != nil {
+						s.Warnf("    Error removing consumer '%s > %s > %s': %v", a.Name, mset.name(), cfg.Name, err)
+					}
 				}
 				continue
 			}

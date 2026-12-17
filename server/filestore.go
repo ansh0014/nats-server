@@ -14814,9 +14814,12 @@ func (o *consumerFileStore) stateWithCopyLocked(doCopy bool) (*ConsumerState, er
 	// Check on encryption.
 	if o.aek != nil {
 		ns := o.aek.NonceSize()
+		if len(buf) < ns {
+			return nil, errCorruptState
+		}
 		buf, err = o.aek.Open(nil, buf[:ns], buf[ns:], nil)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", errCorruptState, err)
 		}
 	}
 
